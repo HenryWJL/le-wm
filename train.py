@@ -1,4 +1,5 @@
 import os
+from contextlib import contextmanager
 from functools import partial
 from pathlib import Path
 
@@ -14,12 +15,139 @@ from module import SIGReg
 from utils import get_column_normalizer, get_img_preprocessor, SaveCkptCallback
 
 
+def sample_orthonormal_probes(
+    batch_size: int,
+    latent_dim: int,
+    num_probes: int,
+    device: torch.device,
+    dtype: torch.dtype,
+) -> torch.Tensor:
+    """Return K orthonormal probe vectors per batch item: shape (B, K, D)."""
+    assert num_probes <= latent_dim
+    # QR in float32 for numerical stability under AMP (fp16/bf16).
+    g = torch.randn(batch_size, latent_dim, num_probes, device=device, dtype=torch.float32)
+    q, _ = torch.linalg.qr(g, mode="reduced")
+    return q.transpose(1, 2).to(dtype)
+
+
+def rollout_predictor(
+    predictor,
+    z0: torch.Tensor,
+    actions: torch.Tensor,
+    action_encoder,
+    history_size: int,
+    readout=None,
+):
+    """Roll out using the rolling latent/action history used by ``JEPA.rollout``."""
+    outputs = []
+    z_history = z0
+    T = actions.shape[1]
+    H = history_size
+    action_history = actions[:, :H]
+    future_actions = actions[:, H:]
+    for t in range(T - H):
+        z_window = z_history[:, -history_size:]
+        action_window = action_encoder(action_history[:, -history_size:])
+        z = predictor(z_window, action_window)[:, -1]
+        outputs.append(readout(z) if readout is not None else z)
+        z_history = torch.cat((z_history, z.unsqueeze(1)), dim=1)
+        if t < T - H - 1:
+            action_history = torch.cat(
+                (action_history, future_actions[:, t : t + 1]), dim=1
+            )
+    return torch.stack(outputs, dim=-2)
+
+
+def observability_regularizer(
+    predictor,
+    z0: torch.Tensor,
+    actions: torch.Tensor,
+    action_encoder,
+    history_size: int,
+    readout=None,
+    num_probes: int = 16,
+    eps: float = 1e-2,
+    delta: float = 1e-3,
+    target_scale: float = 1.0,
+) -> torch.Tensor:
+    """Estimate the horizon-averaged observability Gramian with random probes."""
+    batch_size, _, latent_dim = z0.shape
+    horizon = actions.shape[1] - history_size
+    num_probes = min(num_probes, latent_dim)
+
+    base_rollout = rollout_predictor(
+        predictor,
+        z0,
+        actions,
+        action_encoder,
+        history_size,
+        readout,
+    )
+    probes = sample_orthonormal_probes(
+        batch_size, latent_dim, num_probes, z0.device, z0.dtype
+    )
+
+    perturbed_z0 = z0.unsqueeze(1).expand(
+        batch_size, num_probes, *z0.shape[1:]
+    ).clone()
+    perturbed_z0[:, :, -1] += eps * probes
+    perturbed_z0 = perturbed_z0.reshape(
+        batch_size * num_probes, *z0.shape[1:]
+    )
+    repeated_actions = actions.unsqueeze(1).expand(
+        batch_size, num_probes, *actions.shape[1:]
+    ).reshape(batch_size * num_probes, *actions.shape[1:])
+    perturbed_rollout = rollout_predictor(
+        predictor,
+        perturbed_z0,
+        repeated_actions,
+        action_encoder,
+        history_size,
+        readout,
+    )
+    output_dim = perturbed_rollout.shape[-1]
+    perturbed_rollout = perturbed_rollout.reshape(
+        batch_size, num_probes, horizon, output_dim
+    )
+
+    sensitivity = (
+        (perturbed_rollout - base_rollout.unsqueeze(1)) / eps
+    ).reshape(batch_size, num_probes, horizon * output_dim)
+    sensitivity = sensitivity.float()
+    gramian = torch.bmm(sensitivity, sensitivity.transpose(1, 2)) / (
+        horizon * target_scale
+    )
+
+    identity = torch.eye(num_probes, device=z0.device, dtype=torch.float32).unsqueeze(0)
+    trace = torch.diagonal(gramian, dim1=-2, dim2=-1).sum(dim=-1)
+    _, logdet = torch.linalg.slogdet(gramian + delta * identity)
+    return ((trace - logdet) / num_probes - (1.0 - delta)).mean()
+
+
+@contextmanager
+def _deterministic_modules(*modules):
+    """Disable dropout and batch-stat updates during finite-difference probes."""
+    training_states = {
+        child: child.training
+        for module in modules
+        for child in module.modules()
+    }
+    try:
+        for module in modules:
+            module.eval()
+        yield
+    finally:
+        for module, training in training_states.items():
+            module.training = training
+
+
 def lejepa_forward(self, batch, stage, cfg):
     """encode observations, predict next states, compute losses."""
 
     ctx_len = cfg.history_size
     n_preds = cfg.num_preds
     lambd = cfg.loss.sigreg.weight
+    observability_weight = cfg.loss.observability.weight
 
     # Replace NaN values with 0 (occurs at sequence boundaries)
     batch["action"] = torch.nan_to_num(batch["action"], 0.0)
@@ -38,7 +166,24 @@ def lejepa_forward(self, batch, stage, cfg):
     # LeWM loss
     output["pred_loss"] = (pred_emb - tgt_emb).pow(2).mean()
     output["sigreg_loss"]= self.sigreg(emb.transpose(0, 1))
-    output["loss"] = output["pred_loss"] + lambd * output["sigreg_loss"]  
+    observability_actions = batch["action"][:, : ctx_len + n_preds]
+    with _deterministic_modules(
+        self.model.predictor, self.model.action_encoder
+    ):
+        output["observability_loss"] = observability_regularizer(
+            predictor=self.model.predictor,
+            z0=ctx_emb,
+            actions=observability_actions,
+            action_encoder=self.model.action_encoder,
+            history_size=ctx_len,
+            readout=None,
+            **cfg.loss.observability.kwargs,
+        )
+    output["loss"] = (
+        output["pred_loss"]
+        + lambd * output["sigreg_loss"]
+        + observability_weight * output["observability_loss"]
+    )
 
     losses_dict = {f"{stage}/{k}": v.detach() for k, v in output.items() if "loss" in k}
     self.log_dict(losses_dict, on_step=True, sync_dist=True)
