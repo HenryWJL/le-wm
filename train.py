@@ -30,38 +30,125 @@ def sample_orthonormal_probes(
     return q.transpose(1, 2).to(dtype)
 
 
+# def rollout_predictor(
+#     predictor,
+#     z0: torch.Tensor,
+#     actions: torch.Tensor,
+#     action_encoder,
+#     history_size: int,
+#     readout=None,
+# ):
+#     """Roll out using the rolling latent/action history used by ``JEPA.rollout``."""
+#     outputs = []
+#     z_history = z0
+#     T = actions.shape[1]
+#     H = history_size
+#     action_history = actions[:, :H]
+#     future_actions = actions[:, H:]
+#     for t in range(T - H):
+#         z_window = z_history[:, -history_size:]
+#         action_window = action_encoder(action_history[:, -history_size:])
+#         z = predictor(z_window, action_window)[:, -1]
+#         outputs.append(readout(z) if readout is not None else z)
+#         z_history = torch.cat((z_history, z.unsqueeze(1)), dim=1)
+#         if t < T - H - 1:
+#             action_history = torch.cat(
+#                 (action_history, future_actions[:, t : t + 1]), dim=1
+#             )
+#     return torch.stack(outputs, dim=-2)
+
+
+# def observability_regularizer(
+#     predictor,
+#     z0: torch.Tensor,
+#     actions: torch.Tensor,
+#     action_encoder,
+#     history_size: int,
+#     readout=None,
+#     num_probes: int = 16,
+#     eps: float = 1e-2,
+#     delta: float = 1e-3,
+#     target_scale: float = 1.0,
+# ) -> torch.Tensor:
+#     """Estimate the horizon-averaged observability Gramian with random probes."""
+#     batch_size, _, latent_dim = z0.shape
+#     horizon = actions.shape[1] - history_size
+#     num_probes = min(num_probes, latent_dim)
+
+#     base_rollout = rollout_predictor(
+#         predictor,
+#         z0,
+#         actions,
+#         action_encoder,
+#         history_size,
+#         readout,
+#     )
+#     probes = sample_orthonormal_probes(
+#         batch_size, latent_dim, num_probes, z0.device, z0.dtype
+#     )
+
+#     perturbed_z0 = z0.unsqueeze(1).expand(
+#         batch_size, num_probes, *z0.shape[1:]
+#     ).clone()
+#     perturbed_z0[:, :, -1] += eps * probes
+#     perturbed_z0 = perturbed_z0.reshape(
+#         batch_size * num_probes, *z0.shape[1:]
+#     )
+#     repeated_actions = actions.unsqueeze(1).expand(
+#         batch_size, num_probes, *actions.shape[1:]
+#     ).reshape(batch_size * num_probes, *actions.shape[1:])
+#     perturbed_rollout = rollout_predictor(
+#         predictor,
+#         perturbed_z0,
+#         repeated_actions,
+#         action_encoder,
+#         history_size,
+#         readout,
+#     )
+#     output_dim = perturbed_rollout.shape[-1]
+#     perturbed_rollout = perturbed_rollout.reshape(
+#         batch_size, num_probes, horizon, output_dim
+#     )
+
+#     sensitivity = (
+#         (perturbed_rollout - base_rollout.unsqueeze(1)) / eps
+#     ).reshape(batch_size, num_probes, horizon * output_dim)
+#     sensitivity = sensitivity.float()
+#     gramian = torch.bmm(sensitivity, sensitivity.transpose(1, 2)) / (
+#         horizon * target_scale
+#     )
+
+#     identity = torch.eye(num_probes, device=z0.device, dtype=torch.float32).unsqueeze(0)
+#     trace = torch.diagonal(gramian, dim1=-2, dim2=-1).sum(dim=-1)
+#     _, logdet = torch.linalg.slogdet(gramian + delta * identity)
+#     return ((trace - logdet) / num_probes - (1.0 - delta)).mean()
+
+
 def rollout_predictor(
-    predictor,
-    z0: torch.Tensor,
-    actions: torch.Tensor,
-    action_encoder,
+    predict_fn,               # pass self.model.predict
+    z0: torch.Tensor,         # (B, H, D)
+    act_emb: torch.Tensor,    # (B, T, D_a) pre-encoded, detached actions
     history_size: int,
     readout=None,
 ):
-    """Roll out using the rolling latent/action history used by ``JEPA.rollout``."""
     outputs = []
     z_history = z0
-    T = actions.shape[1]
+    T = act_emb.shape[1]
     H = history_size
-    action_history = actions[:, :H]
-    future_actions = actions[:, H:]
+    assert T > H, f"Need at least history_size + 1 action steps, got T={T}, H={H}"
     for t in range(T - H):
-        z_window = z_history[:, -history_size:]
-        action_window = action_encoder(action_history[:, -history_size:])
-        z = predictor(z_window, action_window)[:, -1]
+        z_window = z_history[:, -H:]
+        action_window = act_emb[:, t : t + H]
+        z = predict_fn(z_window, action_window)[:, -1]
         outputs.append(readout(z) if readout is not None else z)
         z_history = torch.cat((z_history, z.unsqueeze(1)), dim=1)
-        if t < T - H - 1:
-            action_history = torch.cat(
-                (action_history, future_actions[:, t : t + 1]), dim=1
-            )
     return torch.stack(outputs, dim=-2)
 
 
 def observability_regularizer(
-    predictor,
-    z0: torch.Tensor,
-    actions: torch.Tensor,
+    predict_fn,
+    z0: torch.Tensor,         # (B, H, D)
+    actions: torch.Tensor,    # (B, T, A)
     action_encoder,
     history_size: int,
     readout=None,
@@ -70,58 +157,56 @@ def observability_regularizer(
     delta: float = 1e-3,
     target_scale: float = 1.0,
 ) -> torch.Tensor:
-    """Estimate the horizon-averaged observability Gramian with random probes."""
-    batch_size, _, latent_dim = z0.shape
+    B = z0.shape[0]
+    z0 = z0.detach()
+    actions = actions.detach()
+    latent_dim = z0.shape[-1]
     horizon = actions.shape[1] - history_size
+    assert horizon >= 1, f"Invalid horizon={horizon}; check action sequence length."
     num_probes = min(num_probes, latent_dim)
 
-    base_rollout = rollout_predictor(
-        predictor,
-        z0,
-        actions,
-        action_encoder,
-        history_size,
-        readout,
-    )
-    probes = sample_orthonormal_probes(
-        batch_size, latent_dim, num_probes, z0.device, z0.dtype
-    )
+    # Disable AMP autocast and run finite differences strictly in float32
+    with torch.amp.autocast(device_type=z0.device.type, enabled=False):
+        z0_f32 = z0.float()
+        # Encode actions once in fp32 (detached), then expand across probes
+        with torch.no_grad():
+            act_emb = action_encoder(actions.float())
 
-    perturbed_z0 = z0.unsqueeze(1).expand(
-        batch_size, num_probes, *z0.shape[1:]
-    ).clone()
-    perturbed_z0[:, :, -1] += eps * probes
-    perturbed_z0 = perturbed_z0.reshape(
-        batch_size * num_probes, *z0.shape[1:]
-    )
-    repeated_actions = actions.unsqueeze(1).expand(
-        batch_size, num_probes, *actions.shape[1:]
-    ).reshape(batch_size * num_probes, *actions.shape[1:])
-    perturbed_rollout = rollout_predictor(
-        predictor,
-        perturbed_z0,
-        repeated_actions,
-        action_encoder,
-        history_size,
-        readout,
-    )
-    output_dim = perturbed_rollout.shape[-1]
-    perturbed_rollout = perturbed_rollout.reshape(
-        batch_size, num_probes, horizon, output_dim
-    )
+        base_rollout = rollout_predictor(
+            predict_fn, z0_f32, act_emb, history_size, readout
+        )
+        probes = sample_orthonormal_probes(
+            B, latent_dim, num_probes, z0.device, torch.float32
+        )
 
-    sensitivity = (
-        (perturbed_rollout - base_rollout.unsqueeze(1)) / eps
-    ).reshape(batch_size, num_probes, horizon * output_dim)
-    sensitivity = sensitivity.float()
-    gramian = torch.bmm(sensitivity, sensitivity.transpose(1, 2)) / (
-        horizon * target_scale
-    )
+        # Coherent shift across history window (avoids artificial velocity spike)
+        perturbed_z0 = (
+            z0_f32.unsqueeze(1) + eps * probes.unsqueeze(2)
+        ).reshape(B * num_probes, *z0_f32.shape[1:])
+        repeated_act = (
+            act_emb.unsqueeze(1)
+            .expand(B, num_probes, *act_emb.shape[1:])
+            .reshape(B * num_probes, *act_emb.shape[1:])
+        )
+        perturbed_rollout = rollout_predictor(
+            predict_fn, perturbed_z0, repeated_act, history_size, readout
+        )
 
-    identity = torch.eye(num_probes, device=z0.device, dtype=torch.float32).unsqueeze(0)
-    trace = torch.diagonal(gramian, dim1=-2, dim2=-1).sum(dim=-1)
-    _, logdet = torch.linalg.slogdet(gramian + delta * identity)
-    return ((trace - logdet) / num_probes - (1.0 - delta)).mean()
+        output_dim = perturbed_rollout.shape[-1]
+        perturbed_rollout = perturbed_rollout.reshape(B, num_probes, horizon, output_dim)
+
+        sensitivity = (
+            (perturbed_rollout - base_rollout.unsqueeze(1)) / eps
+        ).reshape(B, num_probes, horizon * output_dim)
+        gramian = torch.bmm(sensitivity, sensitivity.transpose(1, 2)) / (
+            horizon * target_scale
+        )
+        # gramian = 0.5 * (gramian + gramian.transpose(-1, -2))
+
+        identity = torch.eye(num_probes, device=z0.device, dtype=torch.float32).unsqueeze(0)
+        trace = torch.diagonal(gramian, dim1=-2, dim2=-1).sum(dim=-1)
+        _, logdet = torch.linalg.slogdet(gramian + delta * identity)
+        return ((trace - logdet) / num_probes - (1.0 - delta)).mean()
 
 
 @contextmanager
@@ -167,11 +252,12 @@ def lejepa_forward(self, batch, stage, cfg):
     output["pred_loss"] = (pred_emb - tgt_emb).pow(2).mean()
     output["sigreg_loss"]= self.sigreg(emb.transpose(0, 1))
     observability_actions = batch["action"][:, : ctx_len + n_preds]
+    print("Training action shape: ", batch["action"].shape)
     with _deterministic_modules(
         self.model.predictor, self.model.action_encoder
     ):
         output["observability_loss"] = observability_regularizer(
-            predictor=self.model.predictor,
+            predict_fn=self.model.predict,
             z0=ctx_emb,
             actions=observability_actions,
             action_encoder=self.model.action_encoder,
