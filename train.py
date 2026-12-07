@@ -252,7 +252,6 @@ def lejepa_forward(self, batch, stage, cfg):
     output["pred_loss"] = (pred_emb - tgt_emb).pow(2).mean()
     output["sigreg_loss"]= self.sigreg(emb.transpose(0, 1))
     observability_actions = batch["action"][:, : ctx_len + n_preds]
-    print("Training action shape: ", batch["action"].shape)
     with _deterministic_modules(
         self.model.predictor, self.model.action_encoder
     ):
