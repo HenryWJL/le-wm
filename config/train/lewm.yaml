@@ -34,6 +34,7 @@ optimizer:
   weight_decay: 1e-3
 
 num_preds: 1
+horizon: 5
 
 loss:
   sigreg:
