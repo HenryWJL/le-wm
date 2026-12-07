@@ -236,10 +236,13 @@ def lejepa_forward(self, batch, stage, cfg):
 
     # Replace NaN values with 0 (occurs at sequence boundaries)
     batch["action"] = torch.nan_to_num(batch["action"], 0.0)
-
+    # Only keep the first (history_size + num_preds) elements for computing LeWM objectives, and use
+    # the full actions (history_size + horizon) for computing observability loss
+    full_actions = batch["action"]
+    batch = {key: value[:, :ctx_len + n_preds] for key, value in batch.items()}
     output = self.model.encode(batch)
 
-    emb = output["emb"]  # (B, T, D)
+    emb = output["emb"]  # (B, history_size + horizon, D)
     act_emb = output["act_emb"]
 
     ctx_emb = emb[:, :ctx_len]
@@ -251,14 +254,14 @@ def lejepa_forward(self, batch, stage, cfg):
     # LeWM loss
     output["pred_loss"] = (pred_emb - tgt_emb).pow(2).mean()
     output["sigreg_loss"]= self.sigreg(emb.transpose(0, 1))
-    observability_actions = batch["action"][:, : ctx_len + n_preds]
+    # Observability loss
     with _deterministic_modules(
         self.model.predictor, self.model.action_encoder
     ):
         output["observability_loss"] = observability_regularizer(
             predict_fn=self.model.predict,
             z0=ctx_emb,
-            actions=observability_actions,
+            actions=full_actions,
             action_encoder=self.model.action_encoder,
             history_size=ctx_len,
             readout=None,
