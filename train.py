@@ -239,16 +239,14 @@ def lejepa_forward(self, batch, stage, cfg):
     # Only keep the first (history_size + num_preds) elements for computing LeWM objectives, and use
     # the full actions (history_size + horizon) for computing observability loss
     full_actions = batch["action"]
-    print("Full Action Shape: ", full_actions.shape)
     batch = {
         key: value[:, :ctx_len + n_preds] if isinstance(value, torch.Tensor) and value.ndim >= 2 else value
         for key, value in batch.items()
     }
     output = self.model.encode(batch)
 
-    emb = output["emb"]  # (B, history_size + horizon, D)
+    emb = output["emb"]
     act_emb = output["act_emb"]
-    print("Action Embedding Shape: ", act_emb)
 
     ctx_emb = emb[:, :ctx_len]
     ctx_act = act_emb[:, : ctx_len]
