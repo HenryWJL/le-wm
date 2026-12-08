@@ -6,9 +6,9 @@ dataset:
   keys_to_load:
     - pixels
     - action
-    - proprio
-    - state
+    # - proprio
+    # - state
   keys_to_cache:
     - action
-    - proprio
-    - state
+    # - proprio
+    # - state
